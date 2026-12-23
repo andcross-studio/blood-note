@@ -129,7 +129,10 @@ fn Pen.add(p: Pen, by: i32, c: u32) -> Pen { Pen { sum: p.sum + by.to_i64(), let
 fn Pen.at(p: Pen, s: Style, f: Font) -> f32 { p.x + p.sum.to_f32() * (s.size / f.units.to_f32()) + p.letters.to_f32() * s.track + p.spaces.to_f32() * s.word }
 
 /// How wide a letter is by itself.
-pub fn Style.letter(s: Style, f: Font, c: u32) -> f32 { Pen { x: 0.0 }.add(f.advances[f.index(c)], c).at(s, f) }
+pub fn Style.letter(s: Style, f: Font, c: u32) -> f32 fails { Unmeasured } {
+    if !f.has(c) { fail Unmeasured { run: 0, at: 0 } }
+    Pen { x: 0.0 }.add(f.advances[f.index(c)], c).at(s, f)
+}
 
 fn letter_start(s: [u8], at: u64) -> u64 {
     let i = at

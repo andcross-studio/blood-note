@@ -37,7 +37,7 @@ blood build example.main -o note-example && ./note-example
 ## Add it to your project
 
 ```sh
-blood pkg add github:andcross-studio/blood-note@v0.0.1 --name typeset
+blood pkg add github:andcross-studio/blood-note@v0.0.2 --name typeset
 ```
 
 The package is called `typeset`. It asks for no permissions (`caps: []`).
@@ -69,6 +69,7 @@ A letter the table lacks is an error (`Unmeasured`) and never a guess.
 - **It doesn't justify, and never adds a hyphen.**
 - **No line breaking for Thai, Lao, Khmer or Burmese,** which needs a dictionary, and no soft hyphens. Chinese, Japanese and Korean are tested on made-up lines, and nobody has yet looked at them on a screen.
 - **From UAX 9 it leaves out** embedding controls and paired brackets. In a paragraph from the left it departs from the standard on purpose: only spaces join Hebrew words, so a comma or a number after one keeps its place.
+- **A font you ask for by a number or size it hasn't got is the first font,** without a word (`Fonts.style`). Letters are never guessed, but this is.
 - **It counts code points,** so a point can land inside an emoji or a letter with its accents.
 - **Lines can end elsewhere than a system's or a browser's would,** at hyphens and dashes above all. We haven't shown that they are the same on two platforms.
 - **Tables are big:** the square of the number of letters, four bytes each. Making them when an app first starts is slow, so make them when you build it if you can.

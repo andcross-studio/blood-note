@@ -544,3 +544,16 @@ test "a script whose letters join is never measured by its letters, whatever the
     for c in refused { assert !f.has(c) }
     for c in taken { assert f.has(c) }
 }
+
+test "whoever asks how wide something is gets an error for a letter without a measure, never a guess" {
+    let fonts = Fonts { sizes: [(3, 10.0)], fonts: [] }
+    fonts.fonts.push(font_of(b"under the hedges"))
+    let s = fonts.style(3, 10.0)
+    assert std.f32.abs(fonts.width(b"the hedges", s)? - width_of(b"the hedges")) < 0.01
+    let said = Unmeasured { run: 9, at: 9 }
+    let w = fonts.width(b"the zebra", s) catch { Unmeasured { run, at } => { said = Unmeasured { run, at }; -1.0 } }
+    assert w == -1.0 && said == Unmeasured { run: 0, at: 4 }
+    assert std.f32.abs(s.letter(fonts.fonts[0], 't')? - width_of(b"t")) < 0.01
+    let l = s.letter(fonts.fonts[0], 'z') catch { Unmeasured { .. } => -1.0 }
+    assert l == -1.0
+}

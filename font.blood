@@ -59,8 +59,8 @@ pub fn Fonts.style(f: Fonts, which: u32, size: f32, track: f32 = 0.0, word: f32 
 }
 
 /// How wide some text is on one line.
-pub fn Fonts.width(f: Fonts, text: [u8], s: Style) -> f32 {
+pub fn Fonts.width(f: Fonts, text: [u8], s: Style) -> f32 fails { Unmeasured } {
     let runs = [Run { at: 0, len: text.len().to_u32(), style: 0 }]
     let styles = [s]
-    StyledText { text, runs, styles, fonts: f.fonts }.sum(0, 0, text.len().to_u32(), std.f32.INFINITY).1
+    StyledText { text, runs, styles, fonts: f.fonts }.fit(0, 0, text.len().to_u32(), std.f32.INFINITY)?.1
 }
