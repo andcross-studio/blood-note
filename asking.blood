@@ -1,0 +1,164 @@
+/// What may be asked of lines already set: how wide, where a letter stands, which one is under a finger, where a role begins and ends.
+namespace typeset
+
+/// How much of a run from byte `from` to `to` fits a width, in whole letters: the byte it reaches, and how wide that is. Of an endless
+/// width, how wide the text is; of a line's, less an ellipsis, where to cut it.
+pub fn StyledText.fit(t: StyledText, run: u32, from: u32, to: u32, width: f32) -> (u32, f32) fails { Unmeasured } {
+    let f: view Font = t.fonts[t.styles[t.runs[run.to_u64()].style.to_u64()].font.to_u64()]
+    let i = from.to_u64()
+    while i < to.to_u64() {
+        let c = scalar(t.text, i)
+        if f.index(c.0) == 0 { fail Unmeasured { run, at: i.to_u32() } }
+        i += c.1
+    }
+    t.sum(run, from, to, width)
+}
+
+/// The same, letters without a measure counted as half an em: good for sharing out a width that is known, and for nothing else.
+fn StyledText.sum(t: StyledText, run: u32, from: u32, to: u32, width: f32) -> (u32, f32) {
+    let r = t.runs[run.to_u64()]
+    let s = t.styles[r.style.to_u64()]
+    let f: view Font = t.fonts[s.font.to_u64()]
+    let last = t.index_before(r, from.to_u64())
+    let pen = Pen { x: 0.0 }
+    let w: f32 = 0.0
+    let i = from.to_u64()
+    while i < to.to_u64() {
+        let c = scalar(t.text, i)
+        let here = f.index(c.0)
+        let figure = s.figure > 0.0 && r.w < 0.0 && c.0 >= '0' && c.0 <= '9'
+        let on = pen.add(if here > 0 { f.advances[last * f.count + here] } else { (f.units / 2).to_i32() }, c.0)
+        let more = if figure { w + s.figure } else { on.at(s, f) }
+        if more > width { break }
+        w = more
+        pen = if figure { Pen { x: w } } else { on }
+        last = here
+        i += c.1
+    }
+    (i.to_u32(), w)
+}
+
+/// What a fragment's own width is to its letters' sum: a word shaped elsewhere has its letters spread over it.
+fn StyledText.stretch(t: StyledText, g: Fragment) -> f32 {
+    let w = t.sum(g.run, g.at, g.at + g.len, std.f32.INFINITY).1
+    if w > 0.0 { g.w / w } else { 0.0 }
+}
+
+/// Where the letter at byte `at` of a fragment starts across the page, which is its right side if it reads from the right; the byte past the
+/// last is the fragment's end.
+pub fn StyledText.x_at(t: StyledText, g: Fragment, at: u32) -> f32 {
+    let w = if at >= g.at + g.len { g.w } else { t.sum(g.run, g.at, at, std.f32.INFINITY).1 * t.stretch(g) }
+    if g.level == 1 { g.x + g.w - w } else { g.x + w }
+}
+
+/// The line at a height, the nearest if there is none. There must be one.
+pub fn Layout.line_at(l: Layout, y: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = l.lines.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if l.lines[mid].y <= y { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Where a letter stands: its two sides across the page, and its line.
+@derive(Copy)
+pub struct Side { left: f32, right: f32, line: u32 }
+
+/// Where every letter stands, by its bytes: for whoever asks about most of them, in one walk. `out` is as long as the text; what isn't set
+/// keeps what it had.
+pub fn Layout.sides(l: Layout, t: StyledText, mut out: [Side]) {
+    for line in 0..l.lines.len() {
+        for k in l.lines[line].from.to_u64()..l.lines[line].to.to_u64() {
+            let g = l.fragments[k]
+            if g.len == 0 { continue }
+            let r = t.runs[g.run.to_u64()]
+            let s = t.styles[r.style.to_u64()]
+            let f: view Font = t.fonts[s.font.to_u64()]
+            let stretch = if r.w >= 0.0 { t.stretch(g) } else { 1.0 }
+            let last = t.index_before(r, g.at.to_u64())
+            let pen = Pen { x: 0.0 }
+            let x: f32 = 0.0
+            let i = g.at.to_u64()
+            let end = (g.at + g.len).to_u64()
+            while i < end {
+                let c = scalar(t.text, i)
+                let here = f.index(c.0)
+                pen = pen.add(if here > 0 { f.advances[last * f.count + here] } else { (f.units / 2).to_i32() }, c.0)
+                let next = if i + c.1 == end { g.w } else { pen.at(s, f) * stretch }
+                let side = if g.level == 1 { Side { left: g.x + g.w - next, right: g.x + g.w - x, line: line.to_u32() } } else { Side { left: g.x + x, right: g.x + next, line: line.to_u32() } }
+                for b in i..i + c.1 { out[b] = side }
+                x = next
+                last = here
+                i += c.1
+            }
+        }
+    }
+}
+
+/// The line a letter stands on: byte `at` of a run, or the space after it that a line broke at. Whoever holds a letter finds its line again however
+/// often the text is set anew, at any width or size. There must be a line.
+pub fn Layout.line_of(l: Layout, run: u32, at: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = l.lines.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        let i = l.lines[mid].from.to_u64()
+        // a line may have nothing on it: it goes with what comes after
+        if i < l.fragments.len() && (l.fragments[i].run < run || l.fragments[i].run == run && l.fragments[i].at <= at) { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The letter of a line at or nearest to `x`: its fragment, and its byte. None on a line without letters.
+pub fn Layout.hit(l: Layout, t: StyledText, line: u64, x: f32) -> Option<(u64, u32)> {
+    let best: Option<u64> = .None
+    let least = std.f32.INFINITY
+    for i in l.lines[line].from.to_u64()..l.lines[line].to.to_u64() {
+        let g = l.fragments[i]
+        let far = std.f32.max(g.x - x, x - g.x - g.w)
+        if g.len > 0 && far < least {
+            least = far
+            best = .Some(i)
+        }
+    }
+    let i = best?
+    let g = l.fragments[i]
+    let k = t.stretch(g)
+    let into = if g.level == 1 { g.x + g.w - x } else { x - g.x }
+    let at = t.sum(g.run, g.at, g.at + g.len, if k > 0.0 { into / k } else { 0.0 }).0
+    .Some((i, std.num.min<u64>(at.to_u64(), letter_start(t.text, (g.at + g.len - 1).to_u64())).to_u32()))
+}
+
+/// A range of the text's bytes and its role, a number the caller knows the meaning of. Where ranges overlap the later in the
+/// list wins; what none covers is 0.
+@derive(Copy)
+pub struct RoleRange { from: u32, to: u32, role: u32 }
+
+/// The first part of a fragment from byte `from` that is all of one role, and that role: a line is drawn, underlined or tapped by its parts, the
+/// next from where the last ended. Nothing is set again, and no letter moves.
+pub fn StyledText.part(t: StyledText, g: Fragment, from: u32, roles: [RoleRange]) -> (Fragment, u32) {
+    let end = g.at + g.len
+    let at = from
+    // a host may trim a space that starts what it draws
+    while at + 1 < end && t.text[at.to_u64()] == ' ' { at += 1 }
+    let role = role_at(roles, at)
+    let to = at
+    loop {
+        let next = end
+        for r in roles { for edge in [r.from, r.to] { if edge > to && edge < next { next = edge } } }
+        to = next
+        if to >= end || role_at(roles, to) != role { break }
+    }
+    if at == g.at && to == end { return (g, role) }
+    let a = t.x_at(g, at)
+    let z = t.x_at(g, to)
+    (Fragment { x: std.f32.min(a, z), w: std.f32.abs(z - a), at, len: to - at, ..g }, role)
+}
+
+fn role_at(roles: [RoleRange], at: u32) -> u32 {
+    let role: u32 = 0
+    for r in roles { if r.from <= at && at < r.to { role = r.role } }
+    role
+}

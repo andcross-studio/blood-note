@@ -1,0 +1,19 @@
+/// Room to set a few words in, kept from one time to the next: for whoever sets them as they are drawn.
+namespace typeset
+
+pub struct Slate { runs: Vec<Run>, layout: Layout }
+
+pub fn Slate.new() -> Slate {
+    let s = Slate { runs: Vec.with_capacity<Run>(64), layout: Layout.new() }
+    s.layout.lines.reserve(64)
+    s.layout.fragments.reserve(256)
+    s
+}
+
+/// How far line `i` reaches.
+pub fn Slate.reach(s: Slate, i: u64) -> f32 {
+    let l = s.layout.lines[i]
+    if l.from == l.to { return 0.0 }
+    let g = s.layout.fragments[l.to.to_u64() - 1]
+    g.x + g.w
+}

@@ -1,0 +1,71 @@
+name: Tests
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mac: { type: boolean, description: "On a Mac too" }
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # a Mac only for a release, or when asked: GitHub often has none for hours
+        include: ${{ fromJSON((github.ref_type == 'tag' || inputs.mac) && '[{"os":"ubuntu-24.04","host":"linux-x86_64"},{"os":"macos-15","host":"macos-arm64"}]' || '[{"os":"ubuntu-24.04","host":"linux-x86_64"}]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          version=$(cat .blood-version)
+          base=https://github.com/anomalyco/blood/releases/download/v$version
+          archive=blood-$version-${{ matrix.host }}.tar.gz
+          mkdir -p "$RUNNER_TEMP/blood" && cd "$RUNNER_TEMP/blood"
+          curl -fsSLO "$base/$archive" && curl -fsSLO "$base/SHA256SUMS.txt"
+          grep "  $archive\$" SHA256SUMS.txt | shasum -a 256 -c -
+          tar xzf "$archive" && echo "$PWD" >> "$GITHUB_PATH"
+      - run: ./test.sh
+      - name: Make a table from an open font
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libharfbuzz-dev fonts-dejavu-core
+          cc tools/table.c -o table $(pkg-config --cflags --libs harfbuzz)
+          ./table /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf "a garden" | head -5
+
+  # For a release: a new project from nothing, by the README's own commands, with the example's code in it.
+  newcomer:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          version=$(cat .blood-version)
+          base=https://github.com/anomalyco/blood/releases/download/v$version
+          archive=blood-$version-linux-x86_64.tar.gz
+          mkdir -p "$RUNNER_TEMP/blood" && cd "$RUNNER_TEMP/blood"
+          curl -fsSLO "$base/$archive" && curl -fsSLO "$base/SHA256SUMS.txt"
+          grep "  $archive\$" SHA256SUMS.txt | shasum -a 256 -c -
+          tar xzf "$archive" && echo "$PWD" >> "$GITHUB_PATH"
+      - name: Add it to a new project, by the README's words
+        env:
+          # only needed while the repository is private
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf 'username=x-access-token\npassword=%s\n' "$GH_TOKEN" > "$RUNNER_TEMP/login"
+          git config --global credential.helper "!cat $RUNNER_TEMP/login; true"
+          sed -n '/^## Add it to your project/,/^```$/p' README.md | sed -n '/^```sh$/,/^```$/p' | grep -v '^```' > "$RUNNER_TEMP/steps.sh"
+          grep -q "blood-note@$GITHUB_REF_NAME " "$RUNNER_TEMP/steps.sh"
+          here=$PWD; cd "$RUNNER_TEMP"; blood new page; cd page
+          set -x
+          . "$RUNNER_TEMP/steps.sh"
+          sed 's/^namespace example/namespace page/' "$here/example/main.blood" > main.blood
+          blood build -o ../page-app
+          ../page-app
+          cat package.blood

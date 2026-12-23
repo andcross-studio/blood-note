@@ -1,0 +1,2 @@
+/// Two paragraphs, set for a terminal.
+Package { name: "example", src: ".", entry: "example.main", caps: [.Stdio], deps: [Dep { name: "typeset", source: .Path { path: ".." }, caps: [] }] }

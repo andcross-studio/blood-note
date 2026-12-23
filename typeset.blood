@@ -1,0 +1,312 @@
+/// The one typesetter. Runs of styled text and a width go in; lines come out, with a fragment for each stretch of a run on them.
+///
+/// It knows letters, not what they say: a note's number, a dropped capital or a poem's step is the caller's use of a run, an object
+/// and an indent. Text is borrowed and never copied. Colours aren't here either: a range has a role, and a line is cut into
+/// its roles' parts as it is drawn (`StyledText.part`), so no change of theme sets a line again.
+namespace typeset
+
+/// How a run is set: its font at `size` points an em. `track` is added to every letter and `word` to every space. With
+/// `figure`, each of its figures is that wide and has a fragment of its own, in the middle of it.
+@derive(Copy)
+pub struct Style { font: u32, size: f32, track: f32 = 0.0, word: f32 = 0.0, figure: f32 = 0.0 }
+
+/// A slice of the text in one style. One with a width `w` is never broken nor measured: a word shaped elsewhere, or with no text at
+/// all an object standing in the line. No line breaks inside a run to `keep`, a reference say. Nothing else holds runs apart: a line breaks where
+/// the letters on either side let it. `tag` is the caller's, and means nothing here.
+@derive(Copy)
+pub struct Run { at: u32, len: u32, style: u32, w: f32 = -1.0, keep: bool = false, tag: u32 = 0 }
+
+/// A letter whose run has no width of its own, and whose font has no measure for it. Nothing is set by a guess.
+@derive(Copy, Eq)
+pub struct Unmeasured { run: u32, at: u32 }
+
+/// All that lines are set from.
+@derive(Copy)
+pub struct StyledText { text: [u8], runs: [Run], styles: [Style], fonts: [Font] }
+
+@derive(Copy, Eq)
+pub enum Align { Start, Middle, End }
+
+/// Runs `from` up to `to`. Heights are whole numbers of whatever the caller counts in. `fill`: a last line isn't left with one word alone.
+/// `rtl`: the paragraph starts at the right, and its indents and `Align.Start` are there.
+@derive(Copy)
+pub struct Paragraph { from: u64, to: u64, width: f32, line_height: i32, align: Align = .Start, fill: bool = false, rtl: bool = false }
+
+/// What stands on one line of one run, all reading one way: `len` bytes of the text, `x` across. Spaces at either end are left out. It reads from the
+/// right if its `level` is odd; `gap` is the level of the space before it.
+@derive(Copy, Eq)
+pub struct Fragment { x: f32, w: f32, at: u32, len: u32, run: u32, level: u8, priv gap: u8 = 2 }
+
+/// A line's top and height, and its fragments: `from` up to `to`, in the order they are read.
+@derive(Copy, Eq)
+pub struct Line { y: i32, h: i32, from: u32, to: u32 }
+
+/// Paragraphs set one under another; the next starts at `height`. The caller makes the room and may use it again (`clear`).
+pub struct Layout { lines: Vec<Line>, fragments: Vec<Fragment>, height: i32 }
+
+pub fn Layout.new() -> Layout { Layout { lines: [], fragments: [], height: 0 } }
+
+pub fn Layout.clear(mut l: Layout) {
+    l.lines.clear()
+    l.fragments.clear()
+    l.height = 0
+}
+
+// ---------- setting ----------
+
+/// A letter: its run and its byte.
+@derive(Copy)
+struct Position { run: u64, at: u64 }
+
+/// Where a line may end: what stands on it then, the letter the next one starts with, and whether the text read from the right before it.
+@derive(Copy)
+struct Break { fragments: u64, len: u32, w: f32, next: Position, strong: bool }
+
+/// No letter: an object, which a line isn't broken beside.
+const OBJECT: u32 = 0xFFFC
+const EM_DASH: u32 = 0x2014
+
+/// Quotes, brackets and stops, which stay with the letter beside them.
+fn clings(c: u32) -> bool {
+    c >= 0x2018 && c <= 0x201F || c == OBJECT || c < 128 && (match c.to_u8() {
+        '"' | '\'' | '(' | ')' | '[' | ']' | ',' | '.' | ';' | ':' | '!' | '?' => true
+        _ => false
+    })
+}
+
+/// Chinese and Japanese, with their stops and full-width letters: no space parts their words, and a line may break beside nearly any of them.
+/// Korean isn't among them, as it has spaces.
+@inline
+fn unspaced(c: u32) -> bool {
+    c >= 0x2E80 && (c < 0x3130 || c > 0x318F && c < 0xA4D0 || c >= 0xF900 && c < 0xFB00 || c >= 0xFE30 && c < 0xFE50 || c >= 0xFF00 && c < 0xFFA0 || c >= 0xFFE0 && c < 0xFFE7 || c >= 0x20000 && c < 0x40000)
+}
+
+/// What may not end a line among them: an opening bracket or quote, and what holds to the letter after it.
+fn opens(c: u32) -> bool {
+    match c {
+        '(' | '[' | '{' | '$' | '"' | '\'' | 0xA0 | 0xAB | 0x2018 | 0x201C | 0x202F | 0x2039 | 0x2060 | 0x3008 | 0x300A | 0x300C | 0x300E | 0x3010 | 0x3014 | 0x3016 | 0x3018 | 0x301A | 0x301D | 0xFF08 | 0xFF3B | 0xFF5B | 0xFF5F | 0xFF62 | OBJECT => true
+        _ => false
+    }
+}
+
+/// What may not begin one: a closing bracket or quote, a stop, a mark that repeats or lengthens the letter before it, a small kana, an accent.
+fn closes(c: u32) -> bool {
+    match c {
+        ')' | ']' | '}' | '"' | '\'' | ',' | '.' | ':' | ';' | '!' | '?' | '/' | '%' | '-' | 0xA0 | 0xBB | 0x2010 | 0x2011 | 0x2013 | 0x2019 | 0x201D | 0x2024 | 0x2025 | 0x2026 | 0x202F | 0x203A | 0x2060 => true
+        0x3000 | 0x3001 | 0x3002 | 0x3005 | 0x3009 | 0x300B | 0x300D | 0x300F | 0x3011 | 0x3015 | 0x3017 | 0x3019 | 0x301B | 0x301C | 0x301E | 0x301F | 0x303B => true
+        0x3041 | 0x3043 | 0x3045 | 0x3047 | 0x3049 | 0x3063 | 0x3083 | 0x3085 | 0x3087 | 0x308E | 0x3095 | 0x3096 | 0x30A0 | 0x30A1 | 0x30A3 | 0x30A5 | 0x30A7 | 0x30A9 | 0x30C3 | 0x30E3 | 0x30E5 | 0x30E7 | 0x30EE | 0x30F5 | 0x30F6 | 0x30FB | 0x30FC | 0x30FD | 0x30FE => true
+        0xFF01 | 0xFF05 | 0xFF09 | 0xFF0C | 0xFF0E | 0xFF1A | 0xFF1B | 0xFF1F | 0xFF3D | 0xFF5D | 0xFF60 | 0xFF61 | 0xFF63 | 0xFF64 | 0xFF65 | OBJECT => true
+        _ => c >= 0x300 && c < 0x370 || c >= 0x3099 && c <= 0x309E || c >= 0x31F0 && c < 0x3200 || c >= 0xFE00 && c < 0xFE10 || c >= 0xFF67 && c <= 0xFF70 || c == 0xFF9E || c == 0xFF9F
+    }
+}
+
+/// Korean syllables. A line breaks between two only when it holds one word and that is too wide for it.
+@inline
+fn syllables(last: u32, here: u32) -> bool { last >= 0xAC00 && last <= 0xD7A3 && here >= 0xAC00 && here <= 0xD7A3 }
+
+/// Whether a line may break between two letters: after a space, a hyphen or a dash, before an em dash, and between the letters of a script without
+/// spaces. "9:23–24" and "1-5" stay whole.
+@inline
+fn may_break(last: u32, here: u32) -> bool {
+    if last == SPACE { return here != SPACE }
+    let hyphen = last == '-' || last == 0x5BE
+    if !hyphen && last < 0x2000 && here < 0x2000 || here == SPACE || last == EM_DASH && here == EM_DASH { return false }
+    if unspaced(last) || unspaced(here) { return !opens(last) && !closes(here) }
+    if clings(here) { return false }
+    if here >= '0' && here <= '9' { return last == EM_DASH }
+    hyphen || last == 0x2013 || last == EM_DASH || here == EM_DASH && !clings(last)
+}
+
+/// Letters set one after another from `x`: their sum in the font's units, and how many they are.
+@derive(Copy)
+struct Pen { x: f32, sum: i64 = 0, letters: u32 = 0, spaces: u32 = 0 }
+
+@inline
+fn Pen.add(p: Pen, by: i32, c: u32) -> Pen { Pen { sum: p.sum + by.to_i64(), letters: p.letters + 1, spaces: p.spaces + if c == SPACE { 1 } else { 0 }, ..p } }
+
+/// Where it stands: the one place units become points.
+@inline
+fn Pen.at(p: Pen, s: Style, f: Font) -> f32 { p.x + p.sum.to_f32() * (s.size / f.units.to_f32()) + p.letters.to_f32() * s.track + p.spaces.to_f32() * s.word }
+
+/// How wide a letter is by itself.
+pub fn Style.letter(s: Style, f: Font, c: u32) -> f32 { Pen { x: 0.0 }.add(f.advances[f.index(c)], c).at(s, f) }
+
+fn letter_start(s: [u8], at: u64) -> u64 {
+    let i = at
+    while s[i] & 192 == 128 { i -= 1 }
+    i
+}
+
+/// The index of the letter before byte `at` of a run, in its font; 0 at its start.
+fn StyledText.index_before(t: StyledText, r: Run, at: u64) -> u64 {
+    if at <= r.at.to_u64() { return 0 }
+    t.fonts[t.styles[r.style.to_u64()].font.to_u64()].index(scalar(t.text, letter_start(t.text, at - 1)).0)
+}
+
+/// Sets a paragraph under what is there. Its lines start at `indents`, one after another, the last of them for all that follow: a first line's
+/// step, a hanging line, or lines that run round something beside them. If it can't be measured nothing of it is set.
+pub fn Layout.add(mut l: Layout, t: StyledText, p: Paragraph, indents: [f32]) fails { Unmeasured } {
+    if p.from >= p.to { return }
+    let at = Position { run: p.from, at: t.runs[p.from].at.to_u64() }
+    let strong = p.rtl
+    let n: u64 = 0
+    let was = (l.lines.len(), l.fragments.len(), l.height)
+    while at.run < p.to {
+        let next = l.line(t, p, at, strong, indents[std.num.min<u64>(n, indents.len() - 1)]) catch { Unmeasured { run, at: byte } => {
+            l.lines.truncate(was.0)
+            l.fragments.truncate(was.1)
+            l.height = was.2
+            fail Unmeasured { run, at: byte }
+        } }
+        at = next.0
+        strong = next.1
+        n += 1
+    }
+}
+
+/// Sets one line from a letter on; says which letter the next starts with, and whether the text read from the right before it.
+fn Layout.line(mut l: Layout, t: StyledText, p: Paragraph, from: Position, reads: bool, indent: f32) -> (Position, bool) fails { Unmeasured } {
+    let first = l.fragments.len()
+    let pen = Pen { x: indent }
+    let x = indent
+    let last = SPACE
+    let strong = reads
+    // the last place the line may break, and the one before it
+    let end: Option<Break> = .None
+    let sooner: Option<Break> = .None
+    // where a word too wide for the line may be parted, when nothing else may
+    let within: Option<Break> = .None
+    let gap: u8 = 2
+    let i = from.at
+    for k in from.run..p.to {
+        let r = t.runs[k]
+        let s = t.styles[r.style.to_u64()]
+        let f: view Font = t.fonts[s.font.to_u64()]
+        let whole = r.w >= 0.0
+        if k > from.run { i = r.at.to_u64() }
+        let to = (r.at + r.len).to_u64()
+        let before = if whole { 0 } else { t.index_before(r, i) }
+        // the last fragment goes on
+        let open = false
+        pen = Pen { x }
+        while i < to || whole {
+            let c = if i < to { scalar(t.text, i) } else { (OBJECT, 0u64) }
+            let here = if whole { 0 } else { f.index(c.0) }
+            if !whole && here == 0 { fail Unmeasured { run: k.to_u32(), at: i.to_u32() } }
+            let on = if whole { pen } else { pen.add(f.advances[before * f.count + here], c.0) }
+            let w = if whole { r.w } else { on.at(s, f) - x }
+            let n = if whole { to - i } else { c.1 }
+            // a word shaped elsewhere is a space only when it is nothing else
+            let space = c.0 == SPACE && n == 1
+            let level = s.figure > 0.0 && !whole && c.0 >= '0' && c.0 <= '9'
+            let wide = if level { s.figure } else { w }
+            let count = l.fragments.len()
+            let may = may_break(last, c.0)
+            if count > first && (may || syllables(last, c.0)) && !(r.keep && i > r.at.to_u64()) {
+                let b = Break { fragments: count, len: l.fragments[count - 1].len, w: l.fragments[count - 1].w, next: Position { run: k, at: i }, strong }
+                if may {
+                    sooner = end
+                    end = .Some(b)
+                } else { within = .Some(b) }
+            }
+            if !space && x + wide > p.width && (if end is .Some(_) { end } else { within }) is .Some(e) {
+                let b = if p.fill && sooner is .Some(_) && t.one_word_from(e.next, p.to) { sooner ?? e } else { e }
+                l.fragments.truncate(b.fragments)
+                l.fragments[b.fragments - 1].len = b.len
+                l.fragments[b.fragments - 1].w = b.w
+                l.finish(p, first)
+                return (b.next, b.strong)
+            }
+            if space {
+                // one that would start a line is dropped
+                if count > first {
+                    // it may read the other way from the words on either side of it
+                    gap = t.level(p, Position { run: k, at: i }, c.0, last, strong).0
+                    if gap != l.fragments[count - 1].level { open = false }
+                    pen = on
+                    x += w
+                }
+            } else {
+                let way = t.level(p, Position { run: k, at: i }, c.0, last, strong)
+                strong = way.1
+                if !open || level || l.fragments[count - 1].level != way.0 {
+                    l.fragments.push(Fragment { x: x + (wide - w) * 0.5, w, at: i.to_u32(), len: 0, run: k.to_u32(), level: way.0, gap })
+                }
+                gap = 2
+                open = !level
+                x += wide
+                pen = if level { Pen { x } } else { on }
+                let g = l.fragments.len() - 1
+                l.fragments[g].len = (i + n).to_u32() - l.fragments[g].at
+                if !level { l.fragments[g].w = x - l.fragments[g].x }
+            }
+            last = if whole && n > 1 { scalar(t.text, letter_start(t.text, to - 1)).0 } else { c.0 }
+            before = here
+            i += n
+            if whole { break }
+        }
+    }
+    l.finish(p, first)
+    (Position { run: p.to, at: 0 }, strong)
+}
+
+/// Whether what is left of a paragraph from a letter on is one word; a dash is no word.
+fn StyledText.one_word_from(t: StyledText, from: Position, to: u64) -> bool {
+    let words: u64 = 0
+    let within = false
+    for k in from.run..to {
+        let r = t.runs[k]
+        let i = if k == from.run { from.at } else { r.at.to_u64() }
+        while i < (r.at + r.len).to_u64() {
+            let c = scalar(t.text, i)
+            let d = direction(c.0)
+            if unspaced(c.0) && !closes(c.0) && !opens(c.0) {
+                within = false
+                words += 1
+                if words > 1 { return false }
+            } else if c.0 == SPACE { within = false } else if !within && d != .Neutral && d != .Separator {
+                within = true
+                words += 1
+                if words > 1 { return false }
+            }
+            i += c.1
+        }
+    }
+    words == 1
+}
+
+/// Ends a line with the fragments from `first` on: moves them to their side, and puts what reads the other way in its order.
+fn Layout.finish(mut l: Layout, p: Paragraph, first: u64) {
+    let n = l.fragments.len()
+    l.lines.push(Line { y: l.height, h: p.line_height, from: first.to_u32(), to: n.to_u32() })
+    l.height += p.line_height
+    if n == first { return }
+    let spare = p.width - l.fragments[n - 1].x - l.fragments[n - 1].w
+    let by = match p.align { .Start => 0.0f32, .Middle => spare * 0.5, .End => spare }
+    let turned = p.rtl
+    for i in first..n {
+        l.fragments[i].x += by
+        if l.fragments[i].level > 0 { turned = true }
+    }
+    if !turned { return }
+    // the whole of a paragraph that starts at the right, then each stretch in it that reads against what it stands in
+    if p.rtl { l.mirror(first, n, p.width) }
+    for level in (if p.rtl { 2u8 } else { 1u8 })..3 {
+        let i = first
+        while i < n {
+            let j = i
+            let left = std.f32.INFINITY
+            let right = 0.0 - std.f32.INFINITY
+            while j < n && l.fragments[j].level >= level && (j == i || l.fragments[j].gap >= level) {
+                left = std.f32.min(left, l.fragments[j].x)
+                right = std.f32.max(right, l.fragments[j].x + l.fragments[j].w)
+                j += 1
+            }
+            l.mirror(i, j, left + right)
+            i = std.num.max<u64>(j, i + 1)
+        }
+    }
+}
+
+/// Turns fragments round, `ends` being where they start and end, added.
+fn Layout.mirror(mut l: Layout, from: u64, to: u64, ends: f32) { for i in from..to { l.fragments[i].x = ends - l.fragments[i].x - l.fragments[i].w } }

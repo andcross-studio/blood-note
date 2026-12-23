@@ -1,0 +1,61 @@
+/// Which way letters read (Unicode's UAX 9, without its embedding controls and paired brackets).
+///
+/// A letter's level is 0 where it reads as a left-to-right paragraph does, 1 where it reads from the right, 2 for figures and Latin inside that. Odd levels
+/// read from the right.
+namespace typeset
+
+@derive(Copy, Eq)
+enum Direction { Left, Right, Number, Separator, Neutral }
+
+/// Letters of Hebrew, Arabic and their neighbours; their marks go with them.
+fn direction(c: u32) -> Direction {
+    if c < 0x590 {
+        if c >= '0' && c <= '9' { return .Number }
+        if c == ',' || c == '.' || c == ':' || c == '/' || c == '-' || c == 0xA0 { return .Separator }
+        return if c >= 0xC0 && c != 0xD7 && c != 0xF7 || c < 128 && c | 32 >= 'a' && c | 32 <= 'z' { .Left } else { .Neutral }
+    }
+    if c >= 0x660 && c <= 0x669 || c >= 0x6F0 && c <= 0x6F9 { return .Number }
+    if c < 0x900 || c == 0x200F || c >= 0xFB1D && c <= 0xFDFF || c >= 0xFE70 && c <= 0xFEFF || c >= 0x10800 && c <= 0x10FFF || c >= 0x1E800 && c <= 0x1EFFF { return .Right }
+    if c != 0x200E && c >= 0x2000 && c < 0x2C00 || c >= 0x3000 && c <= 0x3020 || c == OBJECT { .Neutral } else { .Left }
+}
+
+/// The level of the letter `c` at a position, after `last`, where the text last read from the right if `strong`; and how it reads after it.
+/// Between two stretches that read alike what has no way of its own reads as they do; between others, as the paragraph does.
+///
+/// One rule here is not the standard's: in a paragraph from the left, Hebrew words read from the right only as far as spaces alone join them.
+/// A comma or a number after one is the paragraph's, so "דבר, אמר 12" keeps its order. The standard would turn all of it round.
+fn StyledText.level(t: StyledText, p: Paragraph, at: Position, c: u32, last: u32, strong: bool) -> (u8, bool) {
+    if c < 0x590 && !p.rtl && !strong { return (0, false) }
+    let d = direction(c)
+    if d == .Left { return (if p.rtl { 2 } else { 0 }, false) }
+    if d == .Right { return (1, true) }
+    if !p.rtl { return if strong && (c == SPACE || c == 0xA0) && t.next_direction(p, at, true) == .Right { (1, true) } else { (0, false) } }
+    // "3:16" is one number
+    if d == .Number || d == .Separator && direction(last) == .Number && t.letter_after(at) is .Some(n) && direction(n) == .Number { return (2, strong) }
+    if strong { return (1, true) }
+    let next = t.next_direction(p, at, false)
+    (if next == .Left || next == .Number { 2 } else { 1 }, false)
+}
+
+/// The first direction after a position; neutral if nothing more has one, or, `joined`, if anything but a space comes first.
+fn StyledText.next_direction(t: StyledText, p: Paragraph, at: Position, joined: bool) -> Direction {
+    let i = at.at
+    for k in at.run..p.to {
+        let r = t.runs[k]
+        if k > at.run { i = r.at.to_u64() }
+        while i < (r.at + r.len).to_u64() {
+            let c = scalar(t.text, i)
+            let d = direction(c.0)
+            if d != .Neutral && d != .Separator || joined && c.0 != SPACE && c.0 != 0xA0 { return d }
+            i += c.1
+        }
+    }
+    .Neutral
+}
+
+/// The letter after the one at a position, in its run.
+fn StyledText.letter_after(t: StyledText, at: Position) -> Option<u32> {
+    let i = at.at + scalar(t.text, at.at).1
+    let r = t.runs[at.run]
+    if i < (r.at + r.len).to_u64() { .Some(scalar(t.text, i).0) } else { .None }
+}

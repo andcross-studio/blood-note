@@ -1,0 +1,546 @@
+namespace typeset
+
+/// What a made-up font's letter adds after another, a hundred units to the em: every letter a width of its own, and pairs drawn together or apart.
+priv fn made_up(last: u32, here: u32) -> i32 {
+    let w = 40 + (here % 7).to_i32() * 10
+    if last == 0 || last == SPACE || here == SPACE { w } else { w + ((last * 31 + here) % 5).to_i32() * 3 - 6 }
+}
+
+priv fn font_of(text: [u8]) -> Font {
+    let letters: Vec<u32> = [SPACE]
+    let i: u64 = 0
+    while i < text.len() {
+        let c = scalar(text, i)
+        if !letters.contains(c.0) { letters.push(c.0) }
+        i += c.1
+    }
+    let advances: Vec<i32> = []
+    for a in 0..letters.len() + 1 {
+        advances.push(0)
+        for c in letters { advances.push(made_up(if a == 0 { 0 } else { letters[a - 1] }, c)) }
+    }
+    Font.from_table(100, letters, move advances)
+}
+
+/// How wide some text is in it at 10 points.
+priv fn width_of(text: [u8]) -> f32 {
+    let sum: i32 = 0
+    let last: u32 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = scalar(text, i)
+        sum += made_up(last, c.0)
+        last = c.0
+        i += c.1
+    }
+    sum.to_f32() * 0.1
+}
+
+/// Everything a paragraph is made of, drawn at random: words, dashes, hyphens, quotes, letters of two bytes and three, objects, words shaped
+/// elsewhere, figures and runs that read from the right.
+struct Made { text: std.bytes.Bytes, runs: Vec<Run>, styles: Vec<Style>, fonts: Vec<Font>, indents: Vec<f32>, paragraph: Paragraph }
+
+const BITS: [str; 28] = ["a", "bc", "light", "é", "“", "”", "—", "–", "-", ",", ".", "λό", "7", "19", " ", " ", " ", " ", " ", "wonderfully", "中", "文。", "「日", "って", "דבר", "אֶל", "ש", "־"]
+/// Those before the Hebrew.
+const PLAIN: u64 = 24
+
+priv fn made(mut random: std.Tape, mixed: bool) -> Made {
+    let m = Made { text: std.bytes.Bytes.new(), runs: [], styles: [], fonts: [], indents: [], paragraph: Paragraph { from: 0, to: 0, width: 0.0, line_height: 20 } }
+    m.styles.push(Style { font: 0, size: 10.0 })
+    m.styles.push(Style { font: 1, size: 12.5, track: 0.5, word: 0.75 })
+    m.styles.push(Style { font: 0, size: 10.0, figure: 11.0 })
+    for _ in 0..1 + random.pick(12) {
+        let at = m.text.len().to_u32()
+        for _ in 0..random.pick(9) { m.text.push_str(BITS[random.pick(if mixed { BITS.len() } else { PLAIN })]) }
+        let len = m.text.len().to_u32() - at
+        let style = random.pick(3).to_u32()
+        m.runs.push(Run { at, len, style, w: if len == 0 || random.pick(8) == 0 { random.pick(40).to_f32() } else { -1.0 } })
+    }
+    for _ in 0..2 { m.fonts.push(font_of(m.text.view_of())) }
+    for _ in 0..1 + random.pick(3) { m.indents.push(random.pick(30).to_f32()) }
+    m.paragraph = Paragraph {
+        from: 0, to: m.runs.len(), width: 40.0 + random.pick(300).to_f32(), line_height: 20, rtl: mixed && random.pick(2) == 1
+        align: [Align.Start, Align.Middle, Align.End][random.pick(3)], fill: random.pick(2) == 1
+    }
+    m
+}
+
+priv fn Made.styled(m: Made) -> StyledText from { m } { StyledText { text: m.text.view_of(), runs: m.runs.view_of(), styles: m.styles.view_of(), fonts: m.fonts.view_of() } }
+
+test "no letter is lost, repeated or out of order, and only spaces are left out" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let m = made(mut random, true)
+    let t = m.styled()
+    let l = Layout.new()
+    l.add(t, m.paragraph, m.indents)?
+    let at: u32 = 0
+    let run: u32 = 0
+    let next: u32 = 0
+    for line in l.lines {
+        assert line.from == next && line.to >= line.from
+        next = line.to
+        for i in line.from.to_u64()..line.to.to_u64() {
+            let p = l.fragments[i]
+            assert p.run >= run && p.at >= at
+            for k in at..p.at { assert t.text[k.to_u64()] == ' ' }
+            run = p.run
+            at = p.at + p.len
+        }
+    }
+    assert next.to_u64() == l.fragments.len()
+    for k in at.to_u64()..t.text.len() { assert t.text[k] == ' ' }
+}
+
+/// Where the letters may part: each letter's run, byte, and whether a line may start with it.
+@derive(Copy)
+struct Seam { run: u64, at: u64, may: bool }
+
+priv fn seams(t: StyledText) -> Vec<Seam> {
+    let out: Vec<Seam> = []
+    let last = SPACE
+    for k in 0..t.runs.len() {
+        let r = t.runs[k]
+        let i = r.at.to_u64()
+        let to = i + r.len.to_u64()
+        if r.w >= 0.0 {
+            let lone = r.len == 1 && t.text[i] == ' '
+            let here = if r.len == 0 { OBJECT } else if lone { SPACE } else { scalar(t.text, i).0 }
+            out.push(Seam { run: k, at: i, may: may_break(last, here) })
+            last = if r.len == 0 { OBJECT } else { scalar(t.text, letter_start(t.text, to - 1)).0 }
+        } else { while i < to {
+            let c = scalar(t.text, i)
+            out.push(Seam { run: k, at: i, may: may_break(last, c.0) })
+            last = c.0
+            i += c.1
+        } }
+    }
+    out
+}
+
+test "a line is too wide only when nothing in it can be parted, and ends only where it may, when the next piece has no room" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let m = made(mut random, false)
+    m.paragraph.align = .Start
+    m.paragraph.fill = false
+    let t = m.styled()
+    let l = Layout.new()
+    l.add(t, m.paragraph, m.indents)?
+    let all = seams(t)
+    for n in 0..l.lines.len() {
+        let line = l.lines[n]
+        if line.from == line.to { continue }
+        let a = l.fragments[line.from.to_u64()]
+        let z = l.fragments[line.to.to_u64() - 1]
+        let level = t.styles[t.runs[z.run.to_u64()].style.to_u64()].figure
+        let end = z.x + z.w
+        let parted = false
+        for s in all {
+            let inside = s.run > a.run.to_u64() || s.run == a.run.to_u64() && s.at > a.at.to_u64()
+            let short = s.run < z.run.to_u64() || s.run == z.run.to_u64() && s.at < (z.at + z.len).to_u64()
+            if inside && short && s.may { parted = true }
+        }
+        if end > m.paragraph.width + 0.01 { assert !parted }
+        if n + 1 == l.lines.len() || l.lines[n + 1].from == l.lines[n + 1].to { continue }
+        let b = l.fragments[l.lines[n + 1].from.to_u64()]
+        let may = false
+        for s in all { if s.run == b.run.to_u64() && s.at <= b.at.to_u64() && s.at + 8 > b.at.to_u64() && s.may { may = true } }
+        assert may
+        // set wide enough for one more piece, the line takes it: so it had no room
+        let start = m.indents[std.num.min<u64>(n, m.indents.len() - 1)]
+        let more = Layout.new()
+        let _ = more.line(t, Paragraph { width: 1e9, ..m.paragraph }, Position { run: a.run.to_u64(), at: a.at.to_u64() }, false, start)?
+        let stop: f32 = 0.0
+        for p in more.fragments {
+            for s in all {
+                let past = s.run == p.run.to_u64() && s.at >= p.at.to_u64() && s.at < (p.at + std.num.max<u32>(1, p.len)).to_u64()
+                let after = s.run > b.run.to_u64() || s.run == b.run.to_u64() && s.at > b.at.to_u64()
+                if past && after && s.may && stop == 0.0 { stop = t.x_at(p, s.at.to_u32()) }
+            }
+            if stop == 0.0 && p.run == more.fragments[more.fragments.len() - 1].run && p.at == more.fragments[more.fragments.len() - 1].at { stop = p.x + p.w }
+        }
+        // a space, or a figure's own white, may stand at the end of the piece
+        assert stop + 0.01 + level > m.paragraph.width
+    }
+}
+
+test "blocks set together or apart, or again in the same room, come out the same" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let m = made(mut random, true)
+    let t = m.styled()
+    let cut = random.pick(m.runs.len() + 1)
+    let one = Layout.new()
+    one.add(t, Paragraph { to: cut, ..m.paragraph }, m.indents)?
+    let foot = one.height
+    let lines = one.lines.len()
+    let places = one.fragments.len()
+    one.add(t, Paragraph { from: cut, ..m.paragraph }, m.indents)?
+    let two = Layout.new()
+    two.add(t, m.paragraph, m.indents)?
+    two.clear()
+    two.add(t, Paragraph { from: cut, ..m.paragraph }, m.indents)?
+    assert one.lines.len() == lines + two.lines.len() && one.fragments.len() == places + two.fragments.len() && one.height == foot + two.height
+    for i in 0..two.fragments.len() { assert one.fragments[places + i] == two.fragments[i] }
+    for i in 0..two.lines.len() { assert one.lines[lines + i].y == foot + two.lines[i].y }
+}
+
+test "a point on a letter finds it, and the letter stands under the point" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let m = made(mut random, true)
+    let t = m.styled()
+    let l = Layout.new()
+    l.add(t, m.paragraph, m.indents)?
+    for n in 0..l.lines.len() {
+        assert l.line_at(l.lines[n].y + 7) == n
+        for k in l.lines[n].from.to_u64()..l.lines[n].to.to_u64() {
+            let p = l.fragments[k]
+            let i = p.at
+            // an object has no letters, and one narrower than nothing has no room for a finger
+            while i < p.at + p.len {
+                let c = scalar(t.text, i.to_u64())
+                let a = t.x_at(p, i)
+                let z = t.x_at(p, i + c.1.to_u32())
+                assert std.f32.min(a, z) >= p.x - 0.01 && std.f32.max(a, z) <= p.x + p.w + 0.01
+                if std.f32.abs(z - a) > 0.1 {
+                    let .Some(hit) = l.hit(t, n, (a + z) * 0.5) else { assert false; return }
+                    assert hit.0 == k && hit.1 == i
+                }
+                i += c.1.to_u32()
+            }
+        }
+    }
+}
+
+test "every letter is where it is said to be, asked one by one or all at once" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let m = made(mut random, true)
+    let t = m.styled()
+    let l = Layout.new()
+    l.add(t, m.paragraph, m.indents)?
+    let all: Vec<Side> = Vec.filled(t.text.len(), Side { left: -1.0, right: -1.0, line: 0 })
+    l.sides(t, mut all)
+    for n in 0..l.lines.len() {
+        for k in l.lines[n].from.to_u64()..l.lines[n].to.to_u64() {
+            let g = l.fragments[k]
+            let i = g.at
+            while i < g.at + g.len {
+                let c = scalar(t.text, i.to_u64()).1.to_u32()
+                let a = t.x_at(g, i)
+                let z = t.x_at(g, i + c)
+                let s = all[i.to_u64()]
+                // a shaped word none of whose letters has a width keeps its own
+                if t.sum(g.run, g.at, g.at + g.len, std.f32.INFINITY).1 > 0.0 { assert s.line.to_u64() == n && std.f32.abs(s.left - std.f32.min(a, z)) < 0.01 && std.f32.abs(s.right - std.f32.max(a, z)) < 0.01 }
+                i += c
+            }
+        }
+    }
+}
+
+test "a letter held while the page turns and its text grows is on the same line when both are back" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let m = made(mut random, true)
+    let t = m.styled()
+    let l = Layout.new()
+    l.add(t, m.paragraph, m.indents)?
+    let was = l.lines.view_of().to_vec()
+    let n = random.pick(was.len())
+    if was[n].from == was[n].to { return }
+    let held = l.fragments[was[n].from.to_u64()]
+    for _ in 0..random.pick(6) {
+        l.clear()
+        let k = 0.7 + random.pick(20).to_f32() * 0.1
+        let styles = [Style { size: s.size * k, ..s } for s in m.styles]
+        let u = StyledText { text: t.text, runs: t.runs, styles: styles.view_of(), fonts: t.fonts }
+        l.add(u, Paragraph { width: 40.0 + random.pick(900).to_f32(), ..m.paragraph }, m.indents)?
+        // wherever it is now, the letter is on the line it is said to be on
+        let line = l.lines[l.line_of(held.run, held.at)]
+        let there = false
+        for i in line.from.to_u64()..line.to.to_u64() {
+            let g = l.fragments[i]
+            if g.run == held.run && g.at <= held.at && (held.at < g.at + g.len || g.len == 0) { there = true }
+        }
+        assert there
+    }
+    l.clear()
+    l.add(t, m.paragraph, m.indents)?
+    assert l.line_of(held.run, held.at) == n && l.lines == was
+}
+
+test "a reference stays whole, and what is kept together isn't parted at its spaces" {
+    assert !may_break(0x2013, '2') && !may_break('-', '5') && may_break(EM_DASH, '7') && may_break('-', 'b') && !may_break(EM_DASH, 0x201D) && !may_break('.', OBJECT)
+    let text = std.bytes.of_str("as in Log 9:23 above")
+    let font = font_of(text)
+    let fonts: Vec<Font> = []
+    fonts.push(move font)
+    let runs: Vec<Run> = [Run { at: 0, len: 6, style: 0 }, Run { at: 6, len: 8, style: 0, keep: true }, Run { at: 14, len: 6, style: 0 }]
+    let styles: Vec<Style> = [Style { font: 0, size: 10.0 }]
+    let t = StyledText { text: text.view_of(), runs: runs.view_of(), styles: styles.view_of(), fonts: fonts.view_of() }
+    let l = Layout.new()
+    l.add(t, Paragraph { from: 0, to: 3, width: width_of(b"as in Log") + 2.0, line_height: 20 }, [0.0])?
+    assert l.fragments[0].len == 5 && l.fragments[1].at == 6 && l.fragments[1].len == 8 && l.lines[1].from == 1
+}
+
+test "nothing on a line lies over anything else, whichever way it reads" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let m = made(mut random, true)
+    let t = m.styled()
+    let l = Layout.new()
+    l.add(t, m.paragraph, m.indents)?
+    for line in l.lines {
+        for i in line.from.to_u64()..line.to.to_u64() {
+            for j in i + 1..line.to.to_u64() {
+                let a = l.fragments[i]
+                let b = l.fragments[j]
+                assert a.x + a.w <= b.x + 0.01 || b.x + b.w <= a.x + 0.01
+            }
+        }
+    }
+}
+
+/// UAX 9 over a whole paragraph at once, rule by rule, as the standard words it: the levels of its letters. In a paragraph from the left the
+/// app's rule stands in for them.
+priv fn by_the_rules(all: [Direction], spaces: [bool], rtl: bool) -> Vec<u8> {
+    let n = all.len()
+    let d: Vec<Direction> = all.to_vec()
+    // W4: a separator between two numbers is a number
+    for i in 1..std.num.max<u64>(n, 1) { if i + 1 < n && all[i] == .Separator && all[i - 1] == .Number && all[i + 1] == .Number { d[i] = .Number } }
+    // W6: any other is neutral; W7: a number after a letter from the left is one of them
+    if !rtl {
+        // ours, not the standard's: only spaces join Hebrew words
+        for i in 0..n {
+            let right = d[i] == .Right
+            if !right && spaces[i] {
+                let a = i
+                while a > 0 && spaces[a] { a -= 1 }
+                let z = i
+                while z + 1 < n && spaces[z] { z += 1 }
+                right = all[a] == .Right && all[z] == .Right
+            }
+            d[i] = if right { .Right } else { .Left }
+        }
+    }
+    let strong: Direction = if rtl { .Right } else { .Left }
+    for i in 0..n {
+        if d[i] == .Separator { d[i] = .Neutral }
+        if d[i] == .Left || d[i] == .Right { strong = d[i] }
+        if d[i] == .Number && strong == .Left { d[i] = .Left }
+    }
+    // N1 and N2: neutrals read as what stands on both sides of them, else as the paragraph; a number counts as from the right
+    let i: u64 = 0
+    while i < n {
+        let j = i
+        while j < n && d[j] == .Neutral { j += 1 }
+        if j > i {
+            let base: Direction = if rtl { .Right } else { .Left }
+            let a: Direction = if i == 0 { base } else if d[i - 1] == .Number { .Right } else { d[i - 1] }
+            let z: Direction = if j == n { base } else if d[j] == .Number { .Right } else { d[j] }
+            for k in i..j { d[k] = if a == z { a } else { base } }
+        }
+        i = j + 1
+    }
+    [if x == .Right { 1u8 } else if x == .Number || rtl { 2u8 } else { 0u8 } for x in d]
+}
+
+test "a line that reads both ways puts its letters where the standard does" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let text = std.bytes.Bytes.new()
+    text.push_str("a")
+    for _ in 0..1 + random.pick(14) { text.push_str(["b", "ab", "ש", "דבר", "1", "42", " ", " ", ",", ":", "(", ")", "-", "“"][random.pick(14)]) }
+    text.push_str(["z", "ת"][random.pick(2)])
+    let font = font_of(text.view_of())
+    let fonts: Vec<Font> = []
+    fonts.push(move font)
+    let runs: Vec<Run> = [Run { at: 0, len: text.len().to_u32(), style: 0 }]
+    let styles: Vec<Style> = [Style { font: 0, size: 10.0 }]
+    let t = StyledText { text: text.view_of(), runs: runs.view_of(), styles: styles.view_of(), fonts: fonts.view_of() }
+    let rtl = random.pick(2) == 1
+    let l = Layout.new()
+    l.add(t, Paragraph { from: 0, to: 1, width: 9000.0, line_height: 20, rtl }, [0.0])?
+    assert l.lines.len() == 1
+    let at: Vec<u32> = []
+    let all: Vec<Direction> = []
+    let spaces: Vec<bool> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = scalar(text.view_of(), i)
+        at.push(i.to_u32())
+        all.push(direction(c.0))
+        spaces.push(c.0 == SPACE)
+        i += c.1
+    }
+    let levels = by_the_rules(all, spaces, rtl)
+    // L2: from the highest level down, what stands at it or over it is turned round
+    let order = [k for k in 0..at.len()]
+    for level in [2u8, 1u8] {
+        let a: u64 = 0
+        while a < order.len() {
+            let z = a
+            while z < order.len() && levels[order[z]] >= level { z += 1 }
+            for k in 0..(z - a) / 2 {
+                let was = order[a + k]
+                order[a + k] = order[z - 1 - k]
+                order[z - 1 - k] = was
+            }
+            a = z + 1
+        }
+    }
+    let x: f32 = -1.0
+    for k in order {
+        if text.view_of()[at[k].to_u64()] == ' ' { continue }
+        for g in l.fragments {
+            if at[k] >= g.at && at[k] < g.at + g.len {
+                assert g.level == levels[k]
+                let left = std.f32.min(t.x_at(g, at[k]), t.x_at(g, at[k] + scalar(text.view_of(), at[k].to_u64()).1.to_u32()))
+                assert left > x - 0.01
+                x = left
+            }
+        }
+    }
+}
+
+test "a line with Hebrew in it, and a Hebrew one with a number" {
+    let text = std.bytes.of_str("word דבר 12:3 end")
+    let font = font_of(text)
+    let fonts: Vec<Font> = []
+    fonts.push(move font)
+    let runs: Vec<Run> = [Run { at: 0, len: text.len().to_u32(), style: 0 }]
+    let styles: Vec<Style> = [Style { font: 0, size: 10.0 }]
+    let t = StyledText { text: text.view_of(), runs: runs.view_of(), styles: styles.view_of(), fonts: fonts.view_of() }
+    let l = Layout.new()
+    for rtl in [false, true] { l.add(t, Paragraph { from: 0, to: 1, width: 500.0, line_height: 20, rtl }, [0.0])? }
+    let g: view Vec<Fragment> = l.fragments
+    // word דבר 12:3 end
+    assert g[0].x < g[1].x && g[1].x < g[2].x && g[2].at == 12
+    // end 12:3 דבר word, against the right side
+    assert g.len() == 7 && g[6].at == 17 && g[6].x < g[5].x && g[5].x < g[4].x && g[4].x < g[3].x
+}
+
+test "a fragment's parts are all of it, each in the role that wins there, and end to end" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let m = made(mut random, true)
+    let t = m.styled()
+    let l = Layout.new()
+    l.add(t, m.paragraph, m.indents)?
+    let roles: Vec<RoleRange> = []
+    if t.text.is_empty() { return }
+    let n = t.text.len() + 1
+    for k in 0..random.pick(5) {
+        // a range starts and ends between letters
+        let a = letter_start(t.text, random.pick(n) % std.num.max<u64>(1, t.text.len()))
+        let z = letter_start(t.text, random.pick(n) % std.num.max<u64>(1, t.text.len()))
+        roles.push(RoleRange { from: std.num.min<u64>(a, z).to_u32(), to: std.num.max<u64>(a, z).to_u32(), role: k.to_u32() + 1 })
+    }
+    for p in l.fragments {
+        let at = p.at
+        while at < p.at + p.len {
+            let c = t.part(p, at, roles)
+            for i in at..c.0.at { assert t.text[i.to_u64()] == ' ' }
+            assert c.0.len > 0 && c.0.x >= p.x - 0.01 && c.0.x + c.0.w <= p.x + p.w + 0.01
+            for i in c.0.at..c.0.at + c.0.len { assert role_at(roles, i) == c.1 }
+            at = c.0.at + c.0.len
+        }
+        assert at == p.at + p.len
+    }
+}
+
+test "a width is its font's units added up and scaled once" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let m = made(mut random, true)
+    if m.text.len() == 0 { return }
+    let n = m.text.len().to_u32()
+    let runs: Vec<Run> = [Run { at: 0, len: n, style: 0 }]
+    let t = StyledText { text: m.text.view_of(), runs: runs.view_of(), styles: m.styles.view_of(), fonts: m.fonts.view_of() }
+    let w = t.fit(0, 0, n, std.f32.INFINITY)?
+    assert w.0 == n && w.1 == width_of(m.text.view_of())
+    // cut anywhere, what fits is all that does
+    let room = random.pick(200).to_f32()
+    let cut = t.fit(0, 0, n, room)?
+    assert cut.1 <= room && (cut.0 == n || t.fit(0, 0, cut.0 + scalar(t.text, cut.0.to_u64()).1.to_u32(), std.f32.INFINITY)?.1 > room)
+}
+
+test "a letter without a measure is an error, and leaves nothing behind; given its width, its word is set" {
+    let text = std.bytes.of_str("under the old bridge שׁ")
+    let fonts: Vec<Font> = []
+    fonts.push(font_of(b"under the old bridge"))
+    let styles: Vec<Style> = [Style { font: 0, size: 10.0 }]
+    let bare: Vec<Run> = [Run { at: 0, len: text.len().to_u32(), style: 0 }]
+    let l = Layout.new()
+    let p = Paragraph { from: 0, to: 1, width: 60.0, line_height: 20 }
+    let said = Unmeasured { run: 9, at: 0 }
+    l.add(StyledText { text: text.view_of(), runs: bare.view_of(), styles: styles.view_of(), fonts: fonts.view_of() }, p, [0.0]) catch { Unmeasured { run, at } => { said = Unmeasured { run, at } } }
+    assert said == Unmeasured { run: 0, at: 21 } && l.lines.is_empty() && l.fragments.is_empty() && l.height == 0
+    let given: Vec<Run> = [Run { at: 0, len: 21, style: 0 }, Run { at: 21, len: 4, style: 0, w: 11.0 }]
+    let t = StyledText { text: text.view_of(), runs: given.view_of(), styles: styles.view_of(), fonts: fonts.view_of() }
+    l.add(t, Paragraph { to: 2, ..p }, [0.0])?
+    let g = l.fragments[l.fragments.len() - 1]
+    assert g.w == 11.0 && g.level == 1 && t.x_at(g, 21) == g.x + 11.0 && std.f32.abs(t.x_at(g, 23) - g.x - 5.5) < 0.01
+}
+
+test "a last line of one word takes the word before it, when the paragraph asks" {
+    let text = std.bytes.of_str("one two three four")
+    let f = font_of(text)
+    let runs: Vec<Run> = [Run { at: 0, len: 18, style: 0 }]
+    let styles: Vec<Style> = [Style { font: 0, size: 10.0 }]
+    let fonts: Vec<Font> = []
+    fonts.push(move f)
+    let t = StyledText { text: text.view_of(), runs: runs.view_of(), styles: styles.view_of(), fonts: fonts.view_of() }
+    let room = width_of(b"one two three") + 1.0
+    let l = Layout.new()
+    l.add(t, Paragraph { from: 0, to: 1, width: room, line_height: 20 }, [0.0])?
+    assert l.lines.len() == 2 && l.fragments[1].at == 14
+    l.clear()
+    l.add(t, Paragraph { from: 0, to: 1, width: room, line_height: 20, fill: true }, [0.0])?
+    assert l.lines.len() == 2 && l.fragments[1].at == 8 && l.fragments[0].len == 7
+}
+
+/// The lines some text is broken into where `room` letters fit, each as wide as any other.
+priv fn broken(text: str, room: u64) -> Vec<str> fails { Unmeasured, std.Malformed } {
+    let bytes = std.bytes.of_str(text)
+    let letters: Vec<u32> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = scalar(bytes, i)
+        if !letters.contains(c.0) { letters.push(c.0) }
+        i += c.1
+    }
+    let n = letters.len() + 1
+    let fonts: Vec<Font> = []
+    fonts.push(Font.from_table(1, letters, Vec.filled(n * n, 1i32)))
+    let runs = [Run { at: 0, len: bytes.len().to_u32(), style: 0 }]
+    let styles = [Style { font: 0, size: 10.0 }]
+    let l = Layout.new()
+    l.add(StyledText { text: bytes, runs, styles, fonts: fonts.view_of() }, Paragraph { from: 0, to: 1, width: room.to_f32() * 10.0 + 1.0, line_height: 20 }, [0.0])?
+    let out: Vec<str> = []
+    for line in l.lines {
+        let a = l.fragments[line.from.to_u64()]
+        let z = l.fragments[line.to.to_u64() - 1]
+        out.push(std.bytes.Bytes.from_vec(bytes[a.at.to_u64()..(z.at + z.len).to_u64()].to_vec()).to_str()?)
+    }
+    out
+}
+
+test "Chinese and Japanese break between letters, but no line begins with a stop, a closing bracket or a small kana, nor ends with an opening one" {
+    assert broken("「はい」と、いった。", 3)? == ["「は", "い」", "と、", "いっ", "た。"]
+    assert broken("天地玄黄，宇宙洪荒。", 4)? == ["天地玄", "黄，宇宙", "洪荒。"]
+    assert broken("天地（玄黄）宇宙", 3)? == ["天地", "（玄", "黄）宇", "宙"]
+}
+
+test "a word or a number of another script stays whole among them" {
+    assert broken("このiPhoneに5:12まで", 6)? == ["この", "iPhone", "に5:12ま", "で"]
+}
+
+test "Korean breaks at its spaces, and inside a word only when that alone is too wide" {
+    assert broken("하늘에는 구름이 간다", 5)? == ["하늘에는", "구름이", "간다"]
+    assert broken("하늘에는 구름이 간다", 3)? == ["하늘에", "는", "구름이", "간다"]
+}
+
+test "a script whose letters join is never measured by its letters, whatever the table says" {
+    // Hindi, Bengali, Tamil, Thai, Arabic, Syriac, Khmer, Burmese and Tibetan, then what may be
+    let refused: [u32; 10] = [0x939, 0x9AC, 0xBA4, 0xE17, 0x639, 0x710, 0x1780, 0x1019, 0xF56, 0x200D]
+    let taken: [u32; 8] = ['a', 0x3B1, 0x1F00, 0x436, 0x5D0, 0x4E2D, 0x3042, 0xD55C]
+    let letters: Vec<u32> = []
+    for c in refused { letters.push(c) }
+    for c in taken { letters.push(c) }
+    let f = Font.from_table(100, letters, Vec.filled((letters.len() + 1) * (letters.len() + 1), 50i32))
+    for c in refused { assert !f.has(c) }
+    for c in taken { assert f.has(c) }
+}

@@ -1,0 +1,2 @@
+/// Blood Note: styled text and a width in, lines and where each stretch of text stands out. Pure: it may touch nothing.
+Package { name: "typeset", version: "0.0.1", src: ".", caps: [] }

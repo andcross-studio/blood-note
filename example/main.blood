@@ -1,0 +1,57 @@
+/// Two paragraphs set for a terminal, in a font where every letter is one column wide.
+namespace example
+
+const WIDE: u64 = 36
+
+/// A table for such a font: whatever letter came before, the next moves the pen by one.
+priv fn columns() -> typeset.Font {
+    let letters: Vec<u32> = []
+    for c in 32..127u32 { letters.push(c) }
+    let advances: Vec<i32> = Vec.filled((letters.len() + 1) * (letters.len() + 1), 1)
+    typeset.Font.from_table(1, letters, move advances)
+}
+
+/// The lines as text: each fragment is some bytes of ours, and where they start.
+priv fn shown(page: typeset.Layout, text: [u8]) -> str {
+    let out = ""
+    for line in page.lines {
+        let at: u64 = 0
+        for k in line.from.to_u64()..line.to.to_u64() {
+            let f = page.fragments[k]
+            while at < f.x.round().to_u64() { out.push(" "); at += 1 }
+            out.push(std.text.from_utf8_slice(text[f.at.to_u64()..(f.at + f.len).to_u64()]) ?? "")
+            at += f.len.to_u64()
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let first = "A garden wants three things: water, a little shade, and someone who comes back to look."
+    let fern = "Fern, every third day"
+    let cactus = "Cactus, once in a while"
+    let text = std.bytes.of_str("$first$fern$cactus")
+    let (a, b, c) = (first.len().to_u32(), fern.len().to_u32(), cactus.len().to_u32())
+    let runs = [
+        typeset.Run { at: 0, len: a, style: 0 }
+        typeset.Run { at: a, len: b, style: 0 }
+        typeset.Run { at: a + b, len: c, style: 0 }
+    ]
+    let styles = [typeset.Style { font: 0, size: 1.0 }]
+    let fonts: Vec<typeset.Font> = []
+    fonts.push(columns())
+    let t = typeset.StyledText { text: text.view_of(), runs, styles, fonts: fonts.view_of() }
+    let wide = WIDE.to_f32()
+    try {
+        let page = typeset.Layout.new()
+        page.add(t, typeset.Paragraph { from: 0, to: 1, width: wide, line_height: 1 }, [0.0, 2.0])?
+        let notes = typeset.Layout.new()
+        for i in 1..3u64 { notes.add(t, typeset.Paragraph { from: i, to: i + 1, width: wide, line_height: 1, align: .End }, [0.0])? }
+        std.sys.Stdio.write_out(std.bytes.of_str("${shown(page, text.view_of())}\n${shown(notes, text.view_of())}"))?
+        0
+    } catch {
+        typeset.Unmeasured { .. } => { std.sys.Stdio.eprintln("a letter isn't in the table"); 1 }
+        std.sys.IoError { .. } => 1
+    }
+}

@@ -1,0 +1,66 @@
+/// What letters measure. A font is a table, in its own whole units: how far each letter moves the pen after each other letter. A line's width is
+/// a sum of them, scaled once, so it is the same on every machine. Nothing here asks a platform for a width.
+///
+/// The table comes with a font we ship, or was asked once of the platform whose font can't leave it. Where a letter's width depends on more than the
+/// one before it (pointed Hebrew, Arabic), a table can't say it: those letters are left out, and their words come with a width (`Run.w`).
+namespace typeset
+
+const SPACE: u32 = 32
+
+/// Letters whose width a table of pairs can say. These alone have been held against HarfBuzz, over real words: Latin, Greek, Cyrillic, Hebrew's
+/// letters, Chinese, Japanese and Korean, with their stops and signs. In Devanagari, whose letters join and stack, three words in ten came out wrong
+/// by more than a point, so a letter of any script not named here is no letter of the font's: its word is to come with its width (`Run.w`). To add
+/// one, hold its words against a shaper first.
+fn by_pairs(c: u32) -> bool {
+    c < 0x530 || c >= 0x590 && c < 0x600 || c >= 0x1D00 && c < 0x2C00 && c != 0x200C && c != 0x200D || c >= 0x2E00 && c < 0xA000 || c >= 0xAC00 && c < 0xD7A4
+        || c >= 0xF900 && c < 0xFB50 || c >= 0xFE30 && c < 0xFE50 || c >= 0xFF00 && c < 0xFFF0 || c >= 0x20000 && c < 0x40000
+}
+
+/// `advances[last * count + here]` is what letter `here` adds after `last`, `units` of them to an em. Letters are numbered from 1; 0 stands for no
+/// letter before, and for one the table hasn't got.
+pub struct Font { units: u32, indices: Vec<u16>, count: u64, advances: Vec<i32> }
+
+/// `letters[i]` is letter `i + 1`, and `advances` has a row for no letter, then one for each, a column for each in the same order. A letter the font
+/// hasn't got stands below zero in the first row; one of a script that pairs can't measure is left out (`by_pairs`).
+pub fn Font.from_table(units: u32, letters: [u32], move advances: Vec<i32>) -> Font requires units > 0 && advances.len() == (letters.len() + 1) * (letters.len() + 1) {
+    let f = Font { units, indices: [], count: letters.len() + 1, advances: move advances }
+    let last: u32 = 0
+    for c in letters { last = std.num.max<u32>(last, c) }
+    f.indices = Vec.filled(last.to_u64() + 1, 0u16)
+    for i in 0..letters.len() { if f.advances[i + 1] >= 0 && by_pairs(letters[i]) { f.indices[letters[i].to_u64()] = (i + 1).to_u16() } }
+    f
+}
+
+@inline
+fn Font.index(f: Font, c: u32) -> u64 { if c.to_u64() < f.indices.len() { f.indices[c.to_u64()].to_u64() } else { 0 } }
+
+/// Whether the table has a letter.
+pub fn Font.has(f: Font, c: u32) -> bool { f.index(c) > 0 }
+
+/// The letter that starts at byte `i`, and its length.
+@inline
+pub fn scalar(s: [u8], i: u64) -> (u32, u64) {
+    let b = s[i].to_u32()
+    if b < 128 { return (b, 1) }
+    let n: u64 = if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+    let c = b & (127u32 >> n.to_u32())
+    for k in i + 1..i + n { c = c << 6 | s[k].to_u32() & 63 }
+    (c, n)
+}
+
+/// Every font an app sets, each at the sizes it uses: made once, and handed about.
+pub struct Fonts { sizes: Vec<(u32, f32)>, fonts: Vec<Font> }
+
+/// How font `which` is set at a size. One that isn't there is the first: whoever makes the tables is to have them all.
+pub fn Fonts.style(f: Fonts, which: u32, size: f32, track: f32 = 0.0, word: f32 = 0.0) -> Style {
+    let font: u32 = 0
+    for i in 0..f.sizes.len() { if f.sizes[i].0 == which && f.sizes[i].1 == size { font = i.to_u32() } }
+    Style { font, size, track, word }
+}
+
+/// How wide some text is on one line.
+pub fn Fonts.width(f: Fonts, text: [u8], s: Style) -> f32 {
+    let runs = [Run { at: 0, len: text.len().to_u32(), style: 0 }]
+    let styles = [s]
+    StyledText { text, runs, styles, fonts: f.fonts }.sum(0, 0, text.len().to_u32(), std.f32.INFINITY).1
+}
