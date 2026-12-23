@@ -1,5 +1,7 @@
 # Blood Note
 
+![Blood Note: a small typesetter, written in the Blood programming language. Text and a width go in, and lines come out: a paragraph set with a hanging indent.](art/blood-note.png)
+
 A typesetter: styled text and a width go in; lines come out, with where each stretch of text stands. It draws nothing and asks the system nothing. Written in [Blood](https://blood-lang.org), for apps written in Blood.
 
 ```
@@ -58,7 +60,8 @@ cc tools/table.c -o table $(pkg-config --cflags --libs harfbuzz)
 ./table MyFont.ttf "every letter your text has" > table.blood
 ```
 
-A letter the table lacks is an error (`Unmeasured`) and never a guess.
+A letter the table lacks is an error (`Unmeasured`) and never a guess. One thing is shared out by rough measure: inside a word whose whole width you gave (`Run.w`), where each letter stands (`x_at`, `sides`), as only
+the whole is known.
 
 ## What it doesn't do yet
 
