@@ -30,7 +30,7 @@ for line in page.lines { /* its fragments: which bytes of the text, and where th
 You need [Blood 0.0.20](https://github.com/anomalyco/blood#get-started) and Clang 16 or later.
 
 ```sh
-git clone https://github.com/andcross-studio/blood-note && cd blood-note
+git clone https://github.com/future-church-company/blood-note && cd blood-note
 blood build example.main -o note-example && ./note-example
 ```
 
@@ -39,7 +39,7 @@ blood build example.main -o note-example && ./note-example
 ## Add it to your project
 
 ```sh
-blood pkg add github:andcross-studio/blood-note@v0.0.2 --name typeset
+blood pkg add github:future-church-company/blood-note@v0.0.2 --name typeset
 ```
 
 The package is called `typeset`. It asks for no permissions (`caps: []`).
