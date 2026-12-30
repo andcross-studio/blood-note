@@ -34,7 +34,7 @@ git clone https://github.com/future-church-company/blood-note && cd blood-note
 blood build example.main -o note-example && ./note-example
 ```
 
-`./test.sh` runs every test, and this example. They pass on Linux (x86-64) and macOS (Apple silicon). It hasn't been tried on Windows or a phone from here.
+`./test.sh` runs every test, and this example: run it before you merge. They pass on Linux (x86-64) and macOS (Apple silicon). It hasn't been tried on Windows or a phone from here.
 
 ## Add it to your project
 
